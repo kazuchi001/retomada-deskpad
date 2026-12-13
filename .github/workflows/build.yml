@@ -1,0 +1,74 @@
+name: Criar APK
+
+on:
+  push:
+    branches: [main, master, principal]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: criar-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Localizar o projeto
+        run: |
+          for z in *.zip; do [ -f "$z" ] && unzip -oq "$z" -d projeto; done
+          s=$(find . \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/build/*' | head -1)
+          [ -n "$s" ] || { echo "::error::Projeto não encontrado"; exit 1; }
+          echo "PROJ=$(dirname "$s")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Recuperar a chave de teste guardada
+        uses: actions/cache@v4
+        with:
+          path: ~/deskpad-sign/test.p12
+          key: deskpad-test-key-v3
+
+      - name: Criar a chave de teste (só na primeira vez)
+        run: |
+          mkdir -p ~/deskpad-sign
+          if [ ! -f ~/deskpad-sign/test.p12 ]; then
+            keytool -genkeypair -keystore ~/deskpad-sign/test.p12 -storetype PKCS12 -storepass android -keypass android \
+              -alias deskpad -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DeskPad"
+          fi
+
+      - name: Compilar
+        run: |
+          set +e
+          cd "$PROJ"
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          grep -E "^e: |error:|Could not (find|resolve)" build.log | head -30 | while read -r l; do echo "::error::$l"; done
+          exit $code
+
+      - name: Assinar o APK com a chave fixa
+        run: |
+          f=$(ls "$PROJ"/app/build/outputs/apk/debug/*.apk | head -1)
+          [ -n "$f" ] || { echo "::error::APK não encontrado"; exit 1; }
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$signer" sign --ks ~/deskpad-sign/test.p12 --ks-type PKCS12 --ks-pass pass:android --ks-key-alias deskpad --key-pass pass:android --out DeskPad.apk "$f"
+          rm -f DeskPad.apk.idsig
+          echo "DP_VER=$(grep -h -m1 -oE 'versionName *=? *"[^"]+"' "$PROJ"/app/build.gradle* | sed -E 's/.*"([^"]+)"/\1/')" >> "$GITHUB_ENV"
+
+      - name: Publicar link de download (Release "latest")
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest DeskPad.apk --target "$GITHUB_SHA" --title "DeskPad $DP_VER" --notes "DeskPad $DP_VER, APK de teste pronto para instalar."
